@@ -1,0 +1,179 @@
+.floor-plan-container {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background-image:
+    linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.fp-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.8rem;
+  color: rgba(255,255,255,0.2);
+  pointer-events: none;
+}
+
+.floor-plan-hint {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  font-size: 0.72rem;
+  color: rgba(255,255,255,0.25);
+  pointer-events: none;
+  z-index: 5;
+  letter-spacing: 0.02em;
+}
+
+.floor-plan-wrapper {
+  width: 88%;
+  height: 88%;
+  position: relative;
+  border: 2px dashed rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  user-select: none;
+}
+
+.floor-plan-wrapper.is-dragging {
+  cursor: grabbing;
+}
+
+/* Sensor Markers */
+.sensor-marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  z-index: 10;
+  transition: filter 0.2s ease;
+}
+
+.sensor-marker.marker-dragging {
+  z-index: 50;
+  filter: drop-shadow(0 0 12px rgba(96, 165, 250, 0.6));
+  transform: translate(-50%, -50%) scale(1.15);
+}
+
+.sensor-blip {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent-color, #3b82f6);
+  border: 2px solid rgba(255,255,255,0.5);
+  box-shadow: 0 0 10px var(--accent-color, #3b82f6);
+  transition: all 0.3s ease;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.sensor-label-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
+}
+
+.sensor-name {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary, #94a3b8);
+  background: rgba(0,0,0,0.6);
+  padding: 2px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+  max-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sensor-id {
+  font-size: 0.6rem;
+  color: var(--text-muted, #64748b);
+  font-family: monospace;
+  background: rgba(0,0,0,0.5);
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+.sensor-marker.offline {
+  opacity: 0.4;
+}
+.sensor-marker.offline .sensor-blip {
+  background: var(--text-muted, #64748b);
+  box-shadow: none;
+}
+
+/* Beacon pills on the floor plan */
+.beacon-floor-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  justify-content: center;
+  max-width: 130px;
+  pointer-events: none;
+}
+
+.beacon-floor-pill {
+  font-size: 0.58rem;
+  font-weight: 500;
+  background: rgba(16, 185, 129, 0.2);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 9999px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Table Markers */
+.table-marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  z-index: 5;
+  transition: filter 0.2s ease, transform 0.2s ease;
+}
+
+.table-marker.marker-dragging {
+  z-index: 40;
+  filter: drop-shadow(0 0 12px rgba(251, 146, 60, 0.6));
+  transform: translate(-50%, -50%) scale(1.15);
+}
+
+.table-visual {
+  width: 30px;
+  height: 30px;
+  background: rgba(251, 146, 60, 0.15);
+  border: 2px solid rgba(251, 146, 60, 0.4);
+  border-radius: 6px;
+  box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+  pointer-events: none;
+}
+
+.table-label {
+  margin-top: 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary, #94a3b8);
+  background: rgba(0,0,0,0.6);
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  pointer-events: none;
+}

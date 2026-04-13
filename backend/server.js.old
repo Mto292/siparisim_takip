@@ -1,0 +1,292 @@
+const express = require('express');
+const http    = require('http');
+const { Server }       = require('socket.io');
+const { WebSocketServer } = require('ws');
+const cors = require('cors');
+
+const app    = express();
+const server = http.createServer(app);
+app.use(cors());
+app.use(express.json());
+
+const io  = new Server(server, { cors: { origin: '*', methods: ['GET', 'POST'] } });
+const wss = new WebSocketServer({ noServer: true });
+const PORT = process.env.PORT || 3000;
+
+// ─── Configuration ────────────────────────────────────────────────────────────
+const MAX_SAMPLES = 6;          // Smooth RSSI pencere boyutu
+
+// ─── State ────────────────────────────────────────────────────────────────────
+const espConnections = new Map();  // esp_id → WebSocket
+
+// esp_id → { isOnline, version, connectedAt }
+const espNodes = {};
+
+// `${esp_id}::${beacon_mac}` → number[]  (son MAX_SAMPLES örnek)
+const rssiHistory = {};
+
+// `${esp_id}::${beacon_mac}` → timestamp
+const lastSeenMap = {};
+
+// Beacon whitelist: [{ name, mac }]
+let beaconWhitelist = [];
+
+// ─── RSSI Smoothing ───────────────────────────────────────────────────────────
+function addSample(espId, mac, rssi) {
+  const k = `${espId}::${mac}`;
+  if (!rssiHistory[k]) rssiHistory[k] = [];
+  rssiHistory[k].push(rssi);
+  if (rssiHistory[k].length > MAX_SAMPLES) rssiHistory[k].shift();
+  lastSeenMap[k] = Date.now();
+}
+
+function smoothOf(espId, mac) {
+  const k = `${espId}::${mac}`;
+  const a = rssiHistory[k];
+  if (!a || a.length === 0) return null;
+  return a.reduce((s, v) => s + v, 0) / a.length;
+}
+
+// ─── Assignment: her beacon sadece bir ESP32 altında ──────────────────────────
+// Tüm (online) ESP32'ler arasından en iyi smooth RSSI'ye sahip olanı seç
+function computeAssignments() {
+  // Hangi beacon MAC'leri gözlemlendi?
+  const macs = new Set(
+    Object.keys(rssiHistory).map(k => k.split('::')[1])
+  );
+
+  const assignments = {};
+
+  for (const mac of macs) {
+    let bestEsp   = null;
+    let bestSmooth = -Infinity;
+
+    for (const espId of Object.keys(espNodes)) {
+      if (!espNodes[espId].isOnline) continue;
+      const s = smoothOf(espId, mac);
+      if (s !== null && s > bestSmooth) {
+        bestSmooth = s;
+        bestEsp    = espId;
+      }
+    }
+
+    if (bestEsp) {
+      const k = `${bestEsp}::${mac}`;
+      assignments[mac] = {
+        espId:      bestEsp,
+        smoothRssi: Math.round(bestSmooth * 10) / 10,
+        readings:   rssiHistory[k]?.length ?? 0,
+        history:    rssiHistory[k] ?? [],
+        lastSeen:   lastSeenMap[k] ?? null
+      };
+    }
+  }
+
+  return assignments;
+}
+
+function buildState() {
+  return { espNodes, assignments: computeAssignments() };
+}
+
+function emitState() {
+  io.emit('state_update', buildState());
+}
+
+// ─── WebSocket Heartbeat (Ping / Pong) ───────────────────────────────────────
+setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 5000);
+
+// ─── Beacon Timeout: 60 saniye veri gelmezse temizle ─────────────────────────
+const BEACON_TIMEOUT_MS = 60 * 1000;
+
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+
+  for (const key of Object.keys(lastSeenMap)) {
+    if (now - lastSeenMap[key] > BEACON_TIMEOUT_MS) {
+      console.log(`[Timeout] Beacon stale, removing: ${key}`);
+      delete rssiHistory[key];
+      delete lastSeenMap[key];
+      changed = true;
+    }
+  }
+
+  if (changed) emitState();
+}, 30 * 1000);
+
+// ─── ESP32 Raw WebSocket Handler ──────────────────────────────────────────────
+wss.on('connection', ws => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  let currentEspId = null;
+
+  ws.on('message', raw => {
+    try {
+      const data = JSON.parse(raw);
+
+      // ── type: connect ──────────────────────────────────────────────────────
+      if (data.type === 'connect' && data.esp_id) {
+        currentEspId = data.esp_id;
+        espConnections.set(data.esp_id, ws);
+
+        if (!espNodes[data.esp_id]) {
+          espNodes[data.esp_id] = { isOnline: true, version: data.version || null, wifi_rssi: data.wifi_rssi ?? null, connectedAt: Date.now() };
+        } else {
+          espNodes[data.esp_id].isOnline    = true;
+          espNodes[data.esp_id].version     = data.version || espNodes[data.esp_id].version;
+          if (data.wifi_rssi !== undefined) espNodes[data.esp_id].wifi_rssi = data.wifi_rssi;
+          espNodes[data.esp_id].connectedAt = Date.now();
+        }
+
+        console.log(`[WS] Online: ${data.esp_id} v${data.version || '?'}`);
+
+        io.emit('node_connected', { esp_id: data.esp_id, version: data.version || null, wifi_rssi: data.wifi_rssi ?? null });
+        emitState();
+
+        // Mevcut whitelist'i hemen gönder
+        if (beaconWhitelist.length > 0) {
+          ws.send(JSON.stringify({ type: 'whitelist', macs: beaconWhitelist.map(b => b.mac) }));
+        }
+        return;
+      }
+
+      // ── type: rssi ─────────────────────────────────────────────────────────
+      if (data.type === 'rssi' && data.esp_id && data.beacon && data.rssi !== undefined) {
+        const { esp_id, beacon, rssi, version } = data;
+
+        // Fallback kayıt (connect mesajı gelmemişse) veya stale koptuktan sonra geri geldiyse
+        if (!espNodes[esp_id]) {
+          espNodes[esp_id] = { isOnline: true, version: version || null, wifi_rssi: data.wifi_rssi ?? null, connectedAt: Date.now() };
+        } else {
+          espNodes[esp_id].isOnline = true;
+        }
+        if (currentEspId !== esp_id) {
+          currentEspId = esp_id;
+          espConnections.set(esp_id, ws);
+        }
+        if (version) espNodes[esp_id].version = version;
+        if (data.wifi_rssi !== undefined) espNodes[esp_id].wifi_rssi = data.wifi_rssi;
+
+        addSample(esp_id, beacon, Number(rssi));
+        emitState();
+      }
+
+    } catch (e) {
+      console.error('[WS] Invalid JSON:', e.message);
+    }
+  });
+
+  ws.on('close', () => {
+    if (!currentEspId) return;
+    
+    // Eğer kapatılan soket, gerçekten sistemde kayıtlı olan AKTİF soketse State'i çevir.
+    // Başka bir reconnection (yeni soket) eski soketten önce kaydedildiyse, isOnline false YAPMA.
+    if (espConnections.get(currentEspId) === ws) {
+      console.log(`[WS] Offline: ${currentEspId}`);
+      espConnections.delete(currentEspId);
+      if (espNodes[currentEspId]) espNodes[currentEspId].isOnline = false;
+      emitState();
+    }
+  });
+
+  ws.on('error', e => console.error('[WS Error]:', e.message));
+});
+
+// ─── HTTP → WS Upgrade ───────────────────────────────────────────────────────
+server.on('upgrade', (req, socket, head) => {
+  if (req.url === '/esp32') {
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+  }
+});
+
+// ─── REST Endpoints ───────────────────────────────────────────────────────────
+app.get('/api/state',     (req, res) => res.json(buildState()));
+app.get('/api/whitelist', (req, res) => res.json(beaconWhitelist));
+
+app.post('/api/whitelist', (req, res) => {
+  beaconWhitelist = req.body;
+  broadcastWhitelistToAll();
+  console.log(`[Whitelist] Updated: ${beaconWhitelist.length} entries → pushed to all ESP32s`);
+  res.json({ success: true, count: beaconWhitelist.length });
+});
+
+app.post('/api/esp/:esp_id/reset', (req, res) => {
+  const ws = espConnections.get(req.params.esp_id);
+  if (ws) { ws.terminate(); res.json({ success: true }); }
+  else     res.status(404).json({ success: false, message: 'Not connected' });
+});
+
+// ─── Whitelist broadcast helpers ──────────────────────────────────────────────
+function broadcastWhitelistToEsp(ws) {
+  if (ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: 'whitelist', macs: beaconWhitelist.map(b => b.mac) }));
+  }
+}
+function broadcastWhitelistToAll() {
+  for (const ws of espConnections.values()) broadcastWhitelistToEsp(ws);
+}
+
+// ─── Socket.IO (Frontend) ─────────────────────────────────────────────────────
+io.on('connection', socket => {
+  console.log('[IO] Frontend connected:', socket.id);
+  // İlk bağlantıda tam state gönder
+  socket.emit('state_update', buildState());
+  socket.emit('whitelist_sync', beaconWhitelist);
+
+  // Komut iletimi: frontend → ESP32
+  socket.on('send_to_esp', ({ target, json }) => {
+    try {
+      const payload = JSON.stringify(JSON.parse(json));
+      if (target === 'all') {
+        let n = 0;
+        for (const ws of espConnections.values()) {
+          if (ws.readyState === 1) { ws.send(payload); n++; }
+        }
+        socket.emit('send_result', { success: true, message: `Sent to ${n} node(s)` });
+      } else {
+        const ws = espConnections.get(target);
+        if (ws && ws.readyState === 1) {
+          ws.send(payload);
+          socket.emit('send_result', { success: true, message: `Sent to ${target}` });
+        } else {
+          socket.emit('send_result', { success: false, message: `${target} is offline` });
+        }
+      }
+    } catch (e) {
+      socket.emit('send_result', { success: false, message: 'Invalid JSON: ' + e.message });
+    }
+  });
+
+  // Bağlantı sıfırlama
+  socket.on('reset_esp', ({ esp_id }) => {
+    const ws = espConnections.get(esp_id);
+    if (ws) { ws.terminate(); socket.emit('reset_result', { success: true, message: `${esp_id} reset` }); }
+    else       socket.emit('reset_result', { success: false, message: `${esp_id} not connected` });
+  });
+
+  // Whitelist güncelleme
+  socket.on('set_whitelist', list => {
+    beaconWhitelist = list;
+    broadcastWhitelistToAll();
+    io.emit('whitelist_sync', beaconWhitelist);
+    console.log(`[Whitelist] Set via frontend: ${list.length} entries`);
+  });
+
+  socket.on('disconnect', () => console.log('[IO] Frontend disconnected:', socket.id));
+});
+
+// ─── Start ────────────────────────────────────────────────────────────────────
+server.listen(PORT, () => {
+  console.log(`\nBackend running on :${PORT}`);
+  console.log(`  Frontend  → http://localhost:${PORT}`);
+  console.log(`  ESP32     → ws://localhost:${PORT}/esp32`);
+  console.log(`  State API → http://localhost:${PORT}/api/state\n`);
+});
